@@ -1,8 +1,11 @@
 //! Simple and fast BFT agreement inspired by Simplex Consensus.
 //!
 //! Inspired by [Simplex Consensus](https://eprint.iacr.org/2023/463), `simplex` provides
-//! simple and fast BFT agreement that seeks to minimize view latency (i.e. block time)
-//! and to provide optimal finalization latency in a partially synchronous setting.
+//! simple and fast BFT agreement that minimizes both view (i.e. block time) and finalization
+//! latency in a partially synchronous setting.
+//!
+//! _If your application would benefit from succinct consensus certificates or a bias-resistant
+//! VRF, see [Threshold Simplex](crate::threshold_simplex)._
 //!
 //! # Features
 //!
@@ -48,9 +51,9 @@
 //!
 //! ## Joining Consensus
 //!
-//! As soon as `2f+1` votes or finalizes are observed for some view `v`, the `Voter` will enter `v+1`.
-//! This means that a new participant joining consensus will immediately jump ahead to the latest view
-//! and begin participating in consensus (assuming it can verify blocks).
+//! As soon as `2f+1` notarizes, nullifies, or finalizes are observed for some view `v`, the `Voter`
+//! will enter `v+1`. This means that a new participant joining consensus will immediately jump
+//! ahead to the latest view and begin participating in consensus (assuming it can verify blocks).
 //!
 //! ## Persistence
 //!
@@ -67,7 +70,7 @@
 //! Upon entering view `v`:
 //! * Determine leader `l` for view `v`
 //! * Set timer for leader proposal `t_l = 2Δ` and advance `t_a = 3Δ`
-//!     * If leader `l` has not been active (no votes) in last `r` views, set `t_l` to 0.
+//!     * If leader `l` has not been active in last `r` views, set `t_l` to 0.
 //! * If leader `l`, broadcast `notarize(c,v)`
 //!   * If can't propose container in view `v` because missing notarization/nullification for a
 //!     previous view `v_m`, request `v_m`
@@ -127,7 +130,7 @@ mod prover;
 pub use prover::Prover;
 mod verifier;
 mod wire {
-    include!(concat!(env!("OUT_DIR"), "/wire.rs"));
+    include!(concat!(env!("OUT_DIR"), "/simplex.wire.rs"));
 }
 
 /// View is a monotonically increasing counter that represents the current focus of consensus.
@@ -147,20 +150,6 @@ pub struct Context {
 }
 
 use crate::Activity;
-use thiserror::Error;
-
-/// Errors that can occur during consensus.
-#[derive(Debug, Error)]
-pub enum Error {
-    #[error("Network closed")]
-    NetworkClosed,
-    #[error("Invalid message")]
-    InvalidMessage,
-    #[error("Invalid container")]
-    InvalidContainer,
-    #[error("Invalid signature")]
-    InvalidSignature,
-}
 
 /// Notarize a payload at a given view.
 ///
@@ -182,8 +171,7 @@ pub const NULLIFY_AND_FINALIZE: Activity = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use commonware_cryptography::{Ed25519, Scheme, Sha256};
+    use commonware_cryptography::{Ed25519, PublicKey, Scheme, Sha256};
     use commonware_macros::{select, test_traced};
     use commonware_p2p::simulated::{Config, Link, Network, Oracle, Receiver, Sender};
     use commonware_runtime::{
@@ -209,8 +197,8 @@ mod tests {
     /// Registers all validators using the oracle.
     async fn register_validators(
         oracle: &mut Oracle,
-        validators: &[Bytes],
-    ) -> HashMap<Bytes, ((Sender, Receiver), (Sender, Receiver))> {
+        validators: &[PublicKey],
+    ) -> HashMap<PublicKey, ((Sender, Receiver), (Sender, Receiver))> {
         let mut registrations = HashMap::new();
         for validator in validators.iter() {
             let (voter_sender, voter_receiver) =
@@ -242,9 +230,9 @@ mod tests {
     /// otherwise all validators will be linked to all other validators.
     async fn link_validators(
         oracle: &mut Oracle,
-        validators: &[Bytes],
+        validators: &[PublicKey],
         action: Action,
-        restrict_to: Option<fn(usize, usize) -> bool>,
+        restrict_to: Option<fn(usize, usize, usize) -> bool>,
     ) {
         for (i1, v1) in validators.iter().enumerate() {
             for (i2, v2) in validators.iter().enumerate() {
@@ -255,7 +243,7 @@ mod tests {
 
                 // Restrict to certain connections
                 if let Some(f) = restrict_to {
-                    if !f(i1, i2) {
+                    if !f(validators.len(), i1, i2) {
                         continue;
                     }
                 }
@@ -763,7 +751,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Link(link),
-                Some(|i, j| ![i, j].contains(&0usize)),
+                Some(|_, i, j| ![i, j].contains(&0usize)),
             )
             .await;
 
@@ -874,7 +862,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Update(link.clone()),
-                Some(|i, j| ![i, j].contains(&0usize)),
+                Some(|_, i, j| ![i, j].contains(&0usize)),
             )
             .await;
 
@@ -886,7 +874,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Unlink,
-                Some(|i, j| [i, j].contains(&1usize) && ![i, j].contains(&0usize)),
+                Some(|_, i, j| [i, j].contains(&1usize) && ![i, j].contains(&0usize)),
             )
             .await;
 
@@ -899,7 +887,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Link(link),
-                Some(|i, j| [i, j].contains(&0usize) && ![i, j].contains(&1usize)),
+                Some(|_, i, j| [i, j].contains(&0usize) && ![i, j].contains(&1usize)),
             )
             .await;
 
@@ -913,7 +901,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Update(link),
-                Some(|i, j| ![i, j].contains(&1usize)),
+                Some(|_, i, j| ![i, j].contains(&1usize)),
             )
             .await;
 
@@ -1052,7 +1040,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Link(link),
-                Some(|i, j| ![i, j].contains(&0usize)),
+                Some(|_, i, j| ![i, j].contains(&0usize)),
             )
             .await;
 
@@ -1553,7 +1541,7 @@ mod tests {
     #[test_traced]
     fn test_partition() {
         // Create runtime
-        const N: usize = 10;
+        let n = 10;
         let required_containers = 50;
         let activity_timeout = 10;
         let namespace = b"consensus".to_vec();
@@ -1574,7 +1562,7 @@ mod tests {
             // Register participants
             let mut schemes = Vec::new();
             let mut validators = Vec::new();
-            for i in 0..N {
+            for i in 0..n {
                 let scheme = Ed25519::from_seed(i as u64);
                 let pk = scheme.public_key();
                 schemes.push(scheme);
@@ -1691,23 +1679,17 @@ mod tests {
                     }
                     completed.insert(validator);
                 }
-                if completed.len() == N {
+                if completed.len() == n {
                     break;
                 }
             }
 
             // Cut all links between validator halves
-            fn are_separated(a: usize, b: usize) -> bool {
-                let m = N / 2;
+            fn separated(n: usize, a: usize, b: usize) -> bool {
+                let m = n / 2;
                 (a < m && b >= m) || (a >= m && b < m)
             }
-            link_validators(
-                &mut oracle,
-                &validators,
-                Action::Unlink,
-                Some(are_separated),
-            )
-            .await;
+            link_validators(&mut oracle, &validators, Action::Unlink, Some(separated)).await;
 
             // Wait for any in-progress notarizations/finalizations to finish
             runtime.sleep(Duration::from_secs(10)).await;
@@ -1732,7 +1714,7 @@ mod tests {
                 &mut oracle,
                 &validators,
                 Action::Link(link),
-                Some(are_separated),
+                Some(separated),
             )
             .await;
 
@@ -1762,7 +1744,7 @@ mod tests {
                     }
                     completed.insert(validator);
                 }
-                if completed.len() == N {
+                if completed.len() == n {
                     break;
                 }
             }
